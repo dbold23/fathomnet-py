@@ -16,6 +16,7 @@ from fathomnet.scripts.fathomnet_generate import (
     exclude_derived_boxes,
     filter_by_license,
     Arguments,
+    get_images,
     main,
     retry_without_state_flags,
     write_geometry_report,
@@ -300,6 +301,71 @@ class TestEmptyResultDiagnosis(TestCase):
     def test_a_failing_probe_never_becomes_the_failure(self):
         with mock.patch("fathomnet.api.images.find", side_effect=ValueError("boom")):
             self.assertIsNone(retry_without_state_flags(self._args()))
+
+
+class TestAnnotationKeepPredicate(TestCase):
+    """get_images used to keep only images with bounding boxes.
+
+    An image whose only annotation is an outline or a point was dropped before any writer ran, so
+    the animal appeared in no export in any format -- the writers handle both, the pre-filter
+    never let them see one. The --concepts strip had the same blind spot from the other side:
+    it removed non-matching boxes but let masks and points of unrequested concepts through.
+    """
+
+    def _args(self, concepts):
+        return Arguments(
+            output="/tmp/x", concepts=concepts, base_constraints=GeoImageConstraints(),
+            include_all=False, format="coco", img_dir=None,
+        )
+
+    def _point(self, uuid="p", concept="Sebastes"):
+        return APointDTO(uuid=uuid, concept=concept, x=1, y=2)
+
+    def _mask(self, uuid="m", concept="Sebastes"):
+        return ARleMaskDTO(uuid=uuid, concept=concept, maskWidth=4, maskHeight=4,
+                           rleCounts="16")
+
+    def test_an_outline_only_image_survives_to_the_writers(self):
+        image = AImageDTO(uuid="u", rleMasks=[self._mask()])
+        with mock.patch("fathomnet.api.images.find", return_value=[image]):
+            kept = get_images(self._args(["Sebastes"]))
+        self.assertEqual([i.uuid for i in kept], ["u"])
+
+    def test_a_point_only_image_survives_to_the_writers(self):
+        image = AImageDTO(uuid="u", points=[self._point()])
+        with mock.patch("fathomnet.api.images.find", return_value=[image]):
+            kept = get_images(self._args(["Sebastes"]))
+        self.assertEqual([i.uuid for i in kept], ["u"])
+
+    def test_an_image_with_no_annotations_at_all_is_still_dropped(self):
+        """Widening the predicate must not admit images with nothing to export."""
+        with mock.patch("fathomnet.api.images.find", return_value=[AImageDTO(uuid="u")]):
+            self.assertEqual(get_images(self._args(["Sebastes"])), [])
+
+    def test_concepts_filters_points_and_masks_like_boxes(self):
+        """A mask of an unrequested concept would otherwise mint a COCO/YOLO category the user
+        explicitly did not ask for."""
+        image = AImageDTO(
+            uuid="u",
+            boundingBoxes=[
+                ABoundingBoxDTO(uuid="b1", concept="Sebastes", x=0, y=0, width=1, height=1),
+                ABoundingBoxDTO(uuid="b2", concept="Grimpoteuthis", x=0, y=0, width=1, height=1),
+            ],
+            points=[self._point("p1"), self._point("p2", "Grimpoteuthis")],
+            rleMasks=[self._mask("m1"), self._mask("m2", "Grimpoteuthis")],
+        )
+        with mock.patch("fathomnet.api.images.find", return_value=[image]):
+            (kept,) = get_images(self._args(["Sebastes"]))
+        self.assertEqual([b.concept for b in kept.boundingBoxes], ["Sebastes"])
+        self.assertEqual([p.concept for p in kept.points], ["Sebastes"])
+        self.assertEqual([m.concept for m in kept.rleMasks], ["Sebastes"])
+
+    def test_an_image_the_strip_emptied_is_dropped(self):
+        """The strip runs before the keep-predicate, so an image whose every annotation names an
+        unrequested concept leaves with zero annotations and must not stay."""
+        image = AImageDTO(uuid="u", rleMasks=[self._mask("m", "Grimpoteuthis")])
+        with mock.patch("fathomnet.api.images.find", return_value=[image]):
+            self.assertEqual(get_images(self._args(["Sebastes"])), [])
 
 
 class TestCountMode(TestCase):

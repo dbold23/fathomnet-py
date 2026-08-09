@@ -449,7 +449,9 @@ def get_images(args: Arguments) -> Optional[List[AImageDTO]]:
             for image in concept_images:
                 image_uuid_dict[image.uuid] = image
 
-        # Remove any unspecified bounding boxes from the images
+        # Remove any unspecified annotations from the images. Boxes, points, and outlines are
+        # filtered alike: --concepts is a statement about what the dataset contains, and a mask of
+        # a concept the user did not ask for would mint a COCO/YOLO category they did not ask for.
         if not args.include_all:
             for image in image_uuid_dict.values():
                 if image.boundingBoxes:
@@ -458,25 +460,40 @@ def get_images(args: Arguments) -> Optional[List[AImageDTO]]:
                         for box in image.boundingBoxes
                         if box.concept in args.concepts
                     ]
+                if image.points:
+                    image.points = [
+                        point
+                        for point in image.points
+                        if point.concept in args.concepts
+                    ]
+                if image.rleMasks:
+                    image.rleMasks = [
+                        mask
+                        for mask in image.rleMasks
+                        if mask.concept in args.concepts
+                    ]
     else:  # No concepts specified, use the base constraints
         logging.info("Fetching image records...")
         noconcept_images = find_images_paged(args.base_constraints)
         for image in noconcept_images:
             image_uuid_dict[image.uuid] = image
 
-    # Remove any images that don't have bounding boxes
+    # Remove any images that carry no annotations at all. An image annotated only by a point or an
+    # outline still holds an animal the writers can export, so only a truly empty image is dropped.
     image_uuid_dict = {
-        uuid: image for uuid, image in image_uuid_dict.items() if image.boundingBoxes
+        uuid: image
+        for uuid, image in image_uuid_dict.items()
+        if image.boundingBoxes or image.points or image.rleMasks
     }
 
     logging.info(
-        "Found {} unique images with bounding boxes".format(len(image_uuid_dict))
+        "Found {} unique images with annotations".format(len(image_uuid_dict))
     )
 
     # Compute the number of bounding boxes per concept
     concept_counts = {}
     for image in image_uuid_dict.values():
-        for box in image.boundingBoxes:
+        for box in image.boundingBoxes or []:
             concept_counts[box.concept] = concept_counts.get(box.concept, 0) + 1
 
     # Print table of bounding box counts for each concept
