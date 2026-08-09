@@ -135,6 +135,46 @@ class TestLicenseReport(TestCase):
         counted = sum(len(v["annotations"]) for v in report["images"].values())
         self.assertEqual(counted, 3)
 
+    def test_report_matches_the_exported_annotation_set(self):
+        """"Per-annotation" means the annotations the export CONTAINS: every point and outline
+        term, and not the derived boxes the writers exclude from the dataset."""
+        image = AImageDTO(
+            uuid="a", imageLicense="CC0",
+            boundingBoxes=[
+                ABoundingBoxDTO(uuid="drawn", concept="Sebastes", x=0, y=0, width=1, height=1,
+                                annotationLicense="CC0"),
+                ABoundingBoxDTO(uuid="derived", concept="Sebastes", x=0, y=0, width=1, height=1,
+                                annotationLicense="CC-BY", derivedGeometry=True),
+            ],
+            points=[APointDTO(uuid="p", concept="Sebastes", x=1, y=2, annotationLicense="CC0")],
+            rleMasks=[ARleMaskDTO(uuid="m", concept="Sebastes", maskWidth=4, maskHeight=4,
+                                  rleCounts="16", annotationLicense="CC-BY")],
+        )
+        with tempfile.TemporaryDirectory() as d:
+            write_license_report([image], d)
+            report = json.load(open(os.path.join(d, "licenses.json")))
+
+        # The derived box's CC-BY is not counted: its outline is exported instead, and the
+        # writers exclude the box. The mask's and point's terms are, because they are exported.
+        self.assertEqual(report["annotationLicenseCounts"], {"CC0": 2, "CC-BY": 1})
+        entries = report["images"]["a"]["annotations"]
+        self.assertEqual({e["uuid"] for e in entries}, {"drawn", "p", "m"})
+        self.assertEqual({e["type"] for e in entries}, {"boundingBox", "point", "rleMask"})
+
+    def test_a_derived_box_is_counted_when_its_outline_is_not_exported(self):
+        """Same rule as the writers, both halves: without the outline the derived box IS the
+        dataset's record of that animal, so its terms belong in the report."""
+        image = AImageDTO(
+            uuid="a", imageLicense="CC0",
+            boundingBoxes=[ABoundingBoxDTO(uuid="derived", concept="Sebastes", x=0, y=0,
+                                           width=1, height=1, annotationLicense="CC-BY",
+                                           derivedGeometry=True)],
+        )
+        with tempfile.TemporaryDirectory() as d:
+            write_license_report([image], d)
+            report = json.load(open(os.path.join(d, "licenses.json")))
+        self.assertEqual(report["annotationLicenseCounts"], {"CC-BY": 1})
+
     def test_a_no_derivatives_image_is_named_in_the_report(self):
         """51% of the corpus is CC-BY-NC-ND, so silence here is the common case, not a rare one."""
         ims = [_image("a", "CC-BY-NC-ND", ["CC-BY-NC"]), _image("b", "CC0", ["CC0"])]
@@ -154,6 +194,25 @@ class TestLicenseReport(TestCase):
             write_license_report(ims, d)
             report = json.load(open(os.path.join(d, "licenses.json")))
         self.assertEqual(report["noDerivatives"]["byLicense"], {"CC-BY-ND": 1, "CC-BY-NC-ND": 1})
+
+    def test_the_nd_meaning_does_not_overclaim_for_nc_nd(self):
+        """CC-BY-NC-ND permits verbatim redistribution only noncommercially. An unqualified
+        "redistributing them unmodified, with attribution, is permitted" grants a permission the
+        majority licence of the corpus does not, in the one sentence people will quote."""
+        ims = [_image("a", "CC-BY-NC-ND", ["CC-BY-NC"])]
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertLogs(level="WARNING") as logs:
+                write_license_report(ims, d)
+            report = json.load(open(os.path.join(d, "licenses.json")))
+
+        meaning = report["noDerivatives"]["meaning"]
+        self.assertNotIn("unmodified, with attribution, is permitted", meaning)
+        self.assertIn("never permitted", meaning)
+        self.assertIn("noncommercially", meaning)
+
+        warning = "\n".join(logs.output)
+        self.assertNotIn("unmodified with attribution is permitted", warning)
+        self.assertIn("noncommercially", warning)
 
     def test_no_nd_section_when_nothing_is_restricted(self):
         """A warning that fires on a clean export teaches people to ignore warnings."""

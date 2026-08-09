@@ -101,9 +101,10 @@ UNRECORDED = "(no license recorded)"
 # What this is NOT: a judgement about whether training a model on these images is permitted. That
 # is a legal question this tool has no standing to answer, and the warning below deliberately
 # restates the licence rather than drawing a conclusion from it. --img-download copies bytes
-# verbatim (copyfileobj, no re-encode), which is reproduction and is permitted with attribution;
-# what an ND licence forbids is distributing a MODIFIED copy. Only the user knows which they are
-# about to do, so the tool's job is to make sure they know the constraint exists.
+# verbatim (copyfileobj, no re-encode), which is reproduction rather than modification; what an ND
+# licence always forbids is distributing a MODIFIED copy, and CC-BY-NC-ND forbids commercial use
+# besides. Only the user knows which they are about to do, so the tool's job is to make sure they
+# know the constraints exist.
 _NO_DERIVATIVES = ("CC-BY-ND", "CC-BY-NC-ND")
 
 # Fallback URLs for the SPDX ids FathomNet uses, so a dataset can be read without a network call.
@@ -201,15 +202,37 @@ def write_license_report(ims: List[AImageDTO], output_dir: str) -> bool:
     and strips any subclass field. Rather than reach back into the JSON that library just wrote,
     the per-annotation axis goes in a sidecar -- written for every format, so it is one place to
     look regardless of how the dataset was exported.
+
+    It accounts for the annotations the export actually contains: boxes as the writers export
+    them (a box the server materialized from an exported outline is excluded here exactly as
+    exclude_derived_boxes excludes it there), plus every point and outline, whose terms would
+    otherwise appear nowhere but geometry.json.
     """
     per_image = {}
     counts = {}
     for image in ims:
         entries = []
-        for box in image.boundingBoxes or []:
+        for box in exclude_derived_boxes(image):
             spdx = box.annotationLicense or UNRECORDED
             counts[spdx] = counts.get(spdx, 0) + 1
-            entries.append({"uuid": box.uuid, "concept": box.concept, "license": spdx})
+            entries.append(
+                {"uuid": box.uuid, "concept": box.concept, "license": spdx,
+                 "type": "boundingBox"}
+            )
+        for point in image.points or []:
+            spdx = point.annotationLicense or UNRECORDED
+            counts[spdx] = counts.get(spdx, 0) + 1
+            entries.append(
+                {"uuid": point.uuid, "concept": point.concept, "license": spdx,
+                 "type": "point"}
+            )
+        for mask in image.rleMasks or []:
+            spdx = mask.annotationLicense or UNRECORDED
+            counts[spdx] = counts.get(spdx, 0) + 1
+            entries.append(
+                {"uuid": mask.uuid, "concept": mask.concept, "license": spdx,
+                 "type": "rleMask"}
+            )
         per_image[image.uuid] = {
             "imageLicense": image.imageLicense or UNRECORDED,
             # The terms a NEW annotation on this image would inherit. Recorded because it explains
@@ -225,9 +248,12 @@ def write_license_report(ims: List[AImageDTO], output_dir: str) -> bool:
 
     report = {
         "note": (
-            "Per-annotation licenses. COCO cannot express these: its licenses list is keyed from "
-            "images[].license and its annotation object has no license field. The most "
-            "restrictive license present governs practical use of the whole dataset."
+            "Per-annotation licenses, covering the bounding boxes, points, and segmentation "
+            "outlines this export contains; boxes the server derived from an exported outline "
+            "are excluded, exactly as the dataset writers exclude them. COCO cannot express "
+            "these: its licenses list is keyed from images[].license and its annotation object "
+            "has no license field. The most restrictive license present governs practical use "
+            "of the whole dataset."
         ),
         "annotationLicenseCounts": counts,
         "images": per_image,
@@ -242,18 +268,20 @@ def write_license_report(ims: List[AImageDTO], output_dir: str) -> bool:
             "ofTotal": len(ims),
             "byLicense": nd_counts,
             "meaning": (
-                "These images are licensed no-derivatives. Redistributing them unmodified, with "
-                "attribution, is permitted; distributing a modified version is not. Whether a "
-                "particular downstream use counts as a modification is not something this tool "
-                "decides. See https://www.fathomnet.org/datause and the license text itself."
+                "These images are licensed no-derivatives: distributing a modified version is "
+                "never permitted, and whether a particular downstream use counts as a "
+                "modification is not something this tool decides. Redistributing verbatim copies "
+                "with attribution is permitted, for CC-BY-NC-ND only noncommercially; see "
+                "https://www.fathomnet.org/datause and the license text itself."
             ),
             "toExclude": "re-run with --license listing only the ids you want, e.g. --license CC0,CC-BY",
         }
         # Logged as well as written, because a file in the output directory is not seen by someone
         # who pipes this into a training run and reads only the console.
         logging.warning(
-            "%d of %d images in this export are no-derivatives (%s). Redistributing them "
-            "unmodified with attribution is permitted; distributing a modified version is not. "
+            "%d of %d images in this export are no-derivatives (%s). Distributing a modified "
+            "version is never permitted; redistributing verbatim copies with attribution is "
+            "permitted, for CC-BY-NC-ND only noncommercially. "
             "See https://www.fathomnet.org/datause. To exclude them, re-run with --license "
             "listing only the ids you want.",
             len(no_deriv),
