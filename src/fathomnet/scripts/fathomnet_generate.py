@@ -94,6 +94,18 @@ def generate_constraints(
 
 UNRECORDED = "(no license recorded)"
 
+# The no-derivatives family. Held as data rather than inlined at the one call site because the
+# distinction it draws is the single largest fact about the corpus: 51% of FathomNet images are
+# CC-BY-NC-ND, so for most exports this is the ordinary case and not an edge one.
+#
+# What this is NOT: a judgement about whether training a model on these images is permitted. That
+# is a legal question this tool has no standing to answer, and the warning below deliberately
+# restates the licence rather than drawing a conclusion from it. --img-download copies bytes
+# verbatim (copyfileobj, no re-encode), which is reproduction and is permitted with attribution;
+# what an ND licence forbids is distributing a MODIFIED copy. Only the user knows which they are
+# about to do, so the tool's job is to make sure they know the constraint exists.
+_NO_DERIVATIVES = ("CC-BY-ND", "CC-BY-NC-ND")
+
 # Fallback URLs for the SPDX ids FathomNet uses, so a dataset can be read without a network call.
 # Consulted only when the server's own catalog is unavailable; the catalog always wins.
 _SPDX_URLS = {
@@ -206,6 +218,11 @@ def write_license_report(ims: List[AImageDTO], output_dir: str) -> bool:
             "annotations": entries,
         }
 
+    # The ND slice, counted on the IMAGE axis because that is the axis that governs the pixels a
+    # user is about to modify. Counted from the same rows the report describes rather than from a
+    # corpus-wide figure, so it states what is in THIS export.
+    no_deriv = [im for im in ims if im.imageLicense in _NO_DERIVATIVES]
+
     report = {
         "note": (
             "Per-annotation licenses. COCO cannot express these: its licenses list is keyed from "
@@ -215,6 +232,34 @@ def write_license_report(ims: List[AImageDTO], output_dir: str) -> bool:
         "annotationLicenseCounts": counts,
         "images": per_image,
     }
+
+    if no_deriv:
+        nd_counts = {}
+        for im in no_deriv:
+            nd_counts[im.imageLicense] = nd_counts.get(im.imageLicense, 0) + 1
+        report["noDerivatives"] = {
+            "imageCount": len(no_deriv),
+            "ofTotal": len(ims),
+            "byLicense": nd_counts,
+            "meaning": (
+                "These images are licensed no-derivatives. Redistributing them unmodified, with "
+                "attribution, is permitted; distributing a modified version is not. Whether a "
+                "particular downstream use counts as a modification is not something this tool "
+                "decides. See https://www.fathomnet.org/datause and the license text itself."
+            ),
+            "toExclude": "re-run with --license listing only the ids you want, e.g. --license CC0,CC-BY",
+        }
+        # Logged as well as written, because a file in the output directory is not seen by someone
+        # who pipes this into a training run and reads only the console.
+        logging.warning(
+            "%d of %d images in this export are no-derivatives (%s). Redistributing them "
+            "unmodified with attribution is permitted; distributing a modified version is not. "
+            "See https://www.fathomnet.org/datause. To exclude them, re-run with --license "
+            "listing only the ids you want.",
+            len(no_deriv),
+            len(ims),
+            ", ".join(f"{k}: {v}" for k, v in sorted(nd_counts.items())),
+        )
 
     path = os.path.join(output_dir, "licenses.json")
     try:

@@ -133,6 +133,34 @@ class TestLicenseReport(TestCase):
         counted = sum(len(v["annotations"]) for v in report["images"].values())
         self.assertEqual(counted, 3)
 
+    def test_a_no_derivatives_image_is_named_in_the_report(self):
+        """51% of the corpus is CC-BY-NC-ND, so silence here is the common case, not a rare one."""
+        ims = [_image("a", "CC-BY-NC-ND", ["CC-BY-NC"]), _image("b", "CC0", ["CC0"])]
+        with tempfile.TemporaryDirectory() as d:
+            write_license_report(ims, d)
+            report = json.load(open(os.path.join(d, "licenses.json")))
+
+        nd = report["noDerivatives"]
+        self.assertEqual(nd["imageCount"], 1)
+        self.assertEqual(nd["ofTotal"], 2)
+        self.assertEqual(nd["byLicense"], {"CC-BY-NC-ND": 1})
+
+    def test_both_no_derivatives_licenses_are_recognised(self):
+        """CC-BY-ND is the one an NC-focused reader forgets; it restricts derivatives just as hard."""
+        ims = [_image("a", "CC-BY-ND", ["CC-BY"]), _image("b", "CC-BY-NC-ND", ["CC-BY-NC"])]
+        with tempfile.TemporaryDirectory() as d:
+            write_license_report(ims, d)
+            report = json.load(open(os.path.join(d, "licenses.json")))
+        self.assertEqual(report["noDerivatives"]["byLicense"], {"CC-BY-ND": 1, "CC-BY-NC-ND": 1})
+
+    def test_no_nd_section_when_nothing_is_restricted(self):
+        """A warning that fires on a clean export teaches people to ignore warnings."""
+        ims = [_image("a", "CC0", ["CC0"]), _image("b", "CC-BY-NC", ["CC-BY-NC"])]
+        with tempfile.TemporaryDirectory() as d:
+            write_license_report(ims, d)
+            report = json.load(open(os.path.join(d, "licenses.json")))
+        self.assertNotIn("noDerivatives", report)
+
     def test_one_image_can_hold_annotations_under_different_licenses(self):
         """The case COCO cannot express, and the reason this sidecar exists."""
         with tempfile.TemporaryDirectory() as d:
