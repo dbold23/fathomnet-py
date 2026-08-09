@@ -59,6 +59,11 @@ class AImageDTO(DTO):
     imageLicense: Optional[str] = None
     annotationLicense: Optional[str] = None
 
+    # The other two geometry types. Absent from this DTO until now, so points and outlines were
+    # dropped at parse time and could not be exported in any format.
+    points: Optional[List["APointDTO"]] = None
+    rleMasks: Optional[List["ARleMaskDTO"]] = None
+
     def to_pascal_voc(
         self, path: Optional[str] = None, pretty_print: bool = False
     ) -> str:
@@ -83,8 +88,13 @@ class AImageDTO(DTO):
         dir_path, base_name = os.path.split(path)
         folder_name = os.path.basename(dir_path)
 
-        # Encode bounding box data into object tags
+        # Encode bounding box data into object tags.
+        #
+        # A box the server MATERIALIZED from an outline is left out when that outline is also being
+        # written: they describe one animal, and emitting both makes two.
         boxes = self.boundingBoxes or []
+        if self.rleMasks:
+            boxes = [box for box in boxes if not box.derivedGeometry]
         objects = [
             E.object(
                 E.name(
@@ -121,6 +131,58 @@ class AImageDTO(DTO):
             for box in boxes
         ]
 
+        # OUTLINES. Pascal VOC has no way to hold a segmentation inline -- it expects a separate
+        # mask PNG per image and a <segmented> flag -- so each one is written as an object at its
+        # cached extent, carrying the run-length encoding in an <rle> element beside the box.
+        # That way a VOC consumer sees the animal in the place it is, and anything that wants the
+        # actual outline can still find it without a second file.
+        #
+        # Points are deliberately NOT here. A VOC <object> is expected to carry a <bndbox>, and a
+        # point has no extent; writing one with a zero-size box would put an object with no size in
+        # front of every trainer that reads this. They go to geometry.json instead.
+        for mask in self.rleMasks or []:
+            if None in (mask.bboxX, mask.bboxY, mask.bboxWidth, mask.bboxHeight):
+                continue
+            objects.append(
+                E.object(
+                    E.name(
+                        mask.concept
+                        + (
+                            " {}".format(mask.altConcept)
+                            if mask.altConcept is not None
+                            else ""
+                        )
+                    ),
+                    E.pose("Unspecified"),
+                    E.truncated(
+                        str(int(mask.truncated) if mask.truncated is not None else 0)
+                    ),
+                    E.difficult("0"),
+                    E.occluded(
+                        str(int(mask.occluded) if mask.occluded is not None else 0)
+                    ),
+                    *(
+                        [E.license(mask.annotationLicense)]
+                        if mask.annotationLicense is not None
+                        else []
+                    ),
+                    E.bndbox(
+                        E.xmin(str(1 + mask.bboxX)),
+                        E.xmax(str(1 + mask.bboxX + mask.bboxWidth)),
+                        E.ymin(str(1 + mask.bboxY)),
+                        E.ymax(str(1 + mask.bboxY + mask.bboxHeight)),
+                    ),
+                    # COCO compressed RLE verbatim. height/width rather than a COCO-ordered pair,
+                    # because an XML element can afford to name its own axes.
+                    E.rle(
+                        E.encoding("coco-compressed-rle"),
+                        E.height(str(mask.maskHeight)),
+                        E.width(str(mask.maskWidth)),
+                        E.counts(mask.rleCounts or ""),
+                    ),
+                )
+            )
+
         # Encode annotation data
         annotation = E.annotation(
             E.folder(folder_name),
@@ -138,7 +200,7 @@ class AImageDTO(DTO):
                 ),
             ),
             E.size(E.width(str(self.width)), E.height(str(self.height)), E.depth("3")),
-            E.segmented("0"),
+            E.segmented("1" if self.rleMasks else "0"),
             *objects,
         )
 
@@ -194,6 +256,13 @@ class ABoundingBoxDTO(DTO):
     # under different licences, so this belongs on the geometry and cannot be lifted to the image.
     annotationLicense: Optional[str] = None
 
+    # Provenance. derivedGeometry marks a box the server MATERIALIZED from an outline rather than
+    # one a person drew: same animal, same rectangle, generated. An exporter that emits both it and
+    # the outline it came from produces two detections of one animal, which is a labelling error
+    # that no downstream consumer can detect. See exclude_derived_boxes.
+    derivedFromUuid: Optional[str] = None
+    derivedGeometry: Optional[bool] = None
+
 
 class LicenseDTO(DTO):
     """An entry in the server's licence catalog.
@@ -208,6 +277,68 @@ class LicenseDTO(DTO):
     name: Optional[str] = None
     url: Optional[str] = None
     selectable: Optional[bool] = None
+
+
+class APointDTO(DTO):
+    """A point annotation: an animal's location, with no extent.
+
+    Not a degenerate bounding box. A point asserts "the thing is here" and says nothing about how
+    big it is, so writing it as a zero-area box would hand every detection trainer an object with
+    no size.
+    """
+
+    id: Optional[int] = None
+    uuid: Optional[str] = None
+    userDefinedKey: Optional[str] = None
+    concept: Optional[str] = None
+    altConcept: Optional[str] = None
+    groupOf: Optional[bool] = None
+    occluded: Optional[bool] = None
+    observer: Optional[str] = None
+    truncated: Optional[bool] = None
+    x: Optional[int] = None
+    y: Optional[int] = None
+    reviewState: Optional[ReviewState] = None
+    reviewer: Optional[str] = None
+    lastReviewedTimestamp: Optional[str] = None
+    createdTimestamp: Optional[str] = None
+    lastUpdatedTimestamp: Optional[str] = None
+    annotationLicense: Optional[str] = None
+
+
+class ARleMaskDTO(DTO):
+    """A segmentation outline, stored as COCO run-length encoding.
+
+    ``rleCounts`` is COCO's own COMPRESSED RLE string -- the same bytes pycocotools reads -- so it
+    needs no conversion to appear in a COCO ``segmentation`` field. ``maskWidth``/``maskHeight`` are
+    the frame it was traced against and are what COCO's ``size`` needs, in [height, width] order.
+
+    The four ``bbox*`` fields are the outline's extent, cached by the server. They are what lets a
+    format that cannot hold an outline still say where the animal is.
+    """
+
+    id: Optional[int] = None
+    uuid: Optional[str] = None
+    userDefinedKey: Optional[str] = None
+    concept: Optional[str] = None
+    altConcept: Optional[str] = None
+    groupOf: Optional[bool] = None
+    occluded: Optional[bool] = None
+    observer: Optional[str] = None
+    truncated: Optional[bool] = None
+    maskWidth: Optional[int] = None
+    maskHeight: Optional[int] = None
+    rleCounts: Optional[str] = None
+    bboxX: Optional[int] = None
+    bboxY: Optional[int] = None
+    bboxWidth: Optional[int] = None
+    bboxHeight: Optional[int] = None
+    reviewState: Optional[ReviewState] = None
+    reviewer: Optional[str] = None
+    lastReviewedTimestamp: Optional[str] = None
+    createdTimestamp: Optional[str] = None
+    lastUpdatedTimestamp: Optional[str] = None
+    annotationLicense: Optional[str] = None
 
 
 class ApiKey(DTO):

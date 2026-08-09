@@ -3,11 +3,13 @@ import os
 import tempfile
 from unittest import TestCase, mock
 
-from fathomnet.dto import ABoundingBoxDTO, AImageDTO
+from fathomnet.dto import ABoundingBoxDTO, AImageDTO, APointDTO, ARleMaskDTO
 from fathomnet.scripts.fathomnet_generate import (
     UNRECORDED,
     enforce_licenses,
+    exclude_derived_boxes,
     filter_by_license,
+    write_geometry_report,
     write_license_report,
 )
 
@@ -137,3 +139,89 @@ class TestLicenseReport(TestCase):
             report = json.load(open(os.path.join(d, "licenses.json")))
         self.assertEqual(report["images"]["a"]["imageLicense"], UNRECORDED)
         self.assertEqual(report["annotationLicenseCounts"], {UNRECORDED: 1})
+
+
+class TestGeometryExport(TestCase):
+    """Points and outlines, which no format carried until now.
+
+    ``AImageDTO`` declared neither, so both were dropped at parse time and COCO's ``segmentation``
+    was hardcoded ``[]``. An animal annotated only by an outline did not appear in an export at all.
+    """
+
+    def _mask(self, uuid="m", concept="Sebastes", license=None):
+        return ARleMaskDTO(
+            uuid=uuid, concept=concept, maskWidth=100, maskHeight=80,
+            rleCounts="52203", bboxX=10, bboxY=20, bboxWidth=5, bboxHeight=6,
+            annotationLicense=license,
+        )
+
+    def test_masks_and_points_survive_parsing(self):
+        image = AImageDTO.from_dict({
+            "uuid": "u",
+            "points": [{"concept": "Sebastes", "x": 1, "y": 2, "annotationLicense": "CC0"}],
+            "rleMasks": [{"concept": "Sebastes", "rleCounts": "52203", "maskWidth": 4,
+                          "maskHeight": 4, "annotationLicense": "CC-BY-NC"}],
+        })
+        self.assertEqual(image.points[0].x, 1)
+        self.assertEqual(image.rleMasks[0].rleCounts, "52203")
+        self.assertEqual(image.rleMasks[0].annotationLicense, "CC-BY-NC")
+
+    def test_a_derived_box_is_dropped_when_its_outline_is_exported(self):
+        """One animal, one detection. A materialized box and its outline are the same thing."""
+        image = AImageDTO(
+            uuid="u",
+            boundingBoxes=[
+                ABoundingBoxDTO(uuid="drawn", concept="Sebastes", x=0, y=0, width=1, height=1),
+                ABoundingBoxDTO(uuid="derived", concept="Sebastes", x=0, y=0, width=1, height=1,
+                                derivedGeometry=True),
+            ],
+            rleMasks=[self._mask()],
+        )
+        self.assertEqual([b.uuid for b in exclude_derived_boxes(image)], ["drawn"])
+
+    def test_a_derived_box_is_KEPT_when_no_outline_is_exported(self):
+        """Without the outline it is the only record of that animal, so dropping it loses data."""
+        image = AImageDTO(
+            uuid="u",
+            boundingBoxes=[ABoundingBoxDTO(uuid="derived", concept="Sebastes", x=0, y=0,
+                                           width=1, height=1, derivedGeometry=True)],
+        )
+        self.assertEqual([b.uuid for b in exclude_derived_boxes(image)], ["derived"])
+
+    def test_an_older_server_sends_no_flag_and_nothing_is_dropped(self):
+        image = AImageDTO(
+            uuid="u",
+            boundingBoxes=[ABoundingBoxDTO(uuid="b", concept="Sebastes", x=0, y=0,
+                                           width=1, height=1)],
+            rleMasks=[self._mask()],
+        )
+        self.assertEqual(len(exclude_derived_boxes(image)), 1)
+
+    def test_voc_carries_the_outline_and_flags_segmented(self):
+        image = AImageDTO(uuid="u", url="http://x/a.jpg", width=100, height=80,
+                          rleMasks=[self._mask(license="CC-BY-NC")])
+        xml = image.to_pascal_voc()
+        self.assertIn("<segmented>1</segmented>", xml)
+        self.assertIn("coco-compressed-rle", xml)
+        self.assertIn("<counts>52203</counts>", xml)
+        self.assertIn("<license>CC-BY-NC</license>", xml)
+
+    def test_geometry_report_records_points_and_masks(self):
+        image = AImageDTO(
+            uuid="u",
+            points=[APointDTO(uuid="p", concept="Sebastes", x=7, y=8, annotationLicense="CC0")],
+            rleMasks=[self._mask(license="CC-BY")],
+        )
+        with tempfile.TemporaryDirectory() as d:
+            self.assertFalse(write_geometry_report([image], d))
+            report = json.load(open(os.path.join(d, "geometry.json")))
+        self.assertEqual(report["points"][0]["x"], 7)
+        self.assertEqual(report["points"][0]["license"], "CC0")
+        # COCO's size is [height, width]; getting this backwards silently transposes every mask.
+        self.assertEqual(report["masks"][0]["size"], [80, 100])
+        self.assertEqual(report["masks"][0]["bbox"], [10, 20, 5, 6])
+
+    def test_no_geometry_writes_no_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertFalse(write_geometry_report([_image("a", "CC0")], d))
+            self.assertFalse(os.path.exists(os.path.join(d, "geometry.json")))

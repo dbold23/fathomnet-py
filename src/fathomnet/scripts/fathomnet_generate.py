@@ -227,6 +227,101 @@ def write_license_report(ims: List[AImageDTO], output_dir: str) -> bool:
     return False
 
 
+def exclude_derived_boxes(image: AImageDTO) -> list:
+    """This image's bounding boxes, minus any the server materialized from an outline.
+
+    A derived box is the outline's own extent, stored as a real row so it can carry its own
+    license. Exporting it AND the outline it came from emits two detections of one animal, and no
+    consumer downstream can tell they are the same thing.
+
+    Only excluded when the outline is also being exported, and only when the server says so. Older
+    servers send no ``derivedGeometry``, so this is a no-op there rather than a guess.
+    """
+    boxes = image.boundingBoxes or []
+    if not image.rleMasks:
+        return boxes  # nothing to double up with
+    return [box for box in boxes if not box.derivedGeometry]
+
+
+def mask_bbox(mask) -> Optional[tuple]:
+    """An outline's extent as (x, y, width, height), or None if the server did not cache it.
+
+    This is what lets a format with no way to hold an outline still place the animal.
+    """
+    if None in (mask.bboxX, mask.bboxY, mask.bboxWidth, mask.bboxHeight):
+        return None
+    return (mask.bboxX, mask.bboxY, mask.bboxWidth, mask.bboxHeight)
+
+
+def write_yolo_line(f, class_index, x, y, width, height, image_width, image_height):
+    """One YOLO label line: class, then the box centre and size as fractions of the frame."""
+    f.write(
+        "{} {} {} {} {}\n".format(
+            class_index,
+            (x + width / 2) / image_width,
+            (y + height / 2) / image_height,
+            width / image_width,
+            height / image_height,
+        )
+    )
+
+
+def write_geometry_report(ims: List[AImageDTO], output_dir: str) -> bool:
+    """Write geometry.json: every point and outline, losslessly, whatever the format.
+
+    POINTS live here and only here. COCO's annotation requires a bbox and a point has no extent, so
+    the choice is between a sidecar and writing ``bbox: [x, y, 0, 0]`` -- and a zero-area box is
+    not a smaller truth, it is a different one that every detection trainer will treat as a real
+    object and every area filter will mishandle.
+
+    OUTLINES are here too even though COCO carries them natively, because VOC and YOLO cannot: this
+    is the one file that holds the same data regardless of how the dataset was exported.
+    ``rleCounts`` is COCO's compressed RLE verbatim, so it can be handed straight to
+    ``pycocotools.mask.decode`` with ``size`` as [maskHeight, maskWidth].
+    """
+    points, masks = [], []
+    for image in ims:
+        for point in image.points or []:
+            points.append({
+                "imageUuid": image.uuid, "uuid": point.uuid, "concept": point.concept,
+                "x": point.x, "y": point.y, "observer": point.observer,
+                "license": point.annotationLicense or UNRECORDED,
+            })
+        for mask in image.rleMasks or []:
+            masks.append({
+                "imageUuid": image.uuid, "uuid": mask.uuid, "concept": mask.concept,
+                "size": [mask.maskHeight, mask.maskWidth],  # COCO order: height first
+                "counts": mask.rleCounts,
+                "bbox": mask_bbox(mask), "observer": mask.observer,
+                "license": mask.annotationLicense or UNRECORDED,
+            })
+
+    if not points and not masks:
+        return False  # nothing to say; do not litter the output with an empty file
+
+    report = {
+        "note": (
+            "Points and segmentation outlines. Points are here rather than in the dataset because "
+            "COCO requires a bbox and a point has no extent; a zero-area box would read as a real "
+            "object to every trainer. counts is COCO compressed RLE: pass it to "
+            "pycocotools.mask.decode with the size given, which is [height, width]."
+        ),
+        "points": points,
+        "masks": masks,
+    }
+    path = os.path.join(output_dir, "geometry.json")
+    try:
+        with open(path, "w") as f:
+            json.dump(report, f, indent=2, sort_keys=True)
+    except OSError as e:
+        logging.error("Error writing {}: {}".format(path, e))
+        return True
+    logging.info(
+        "Wrote %d point(s) and %d outline(s) to %s", len(points), len(masks), path
+    )
+    return False
+
+
 def write_voc(image: AImageDTO, filename: str):
     """Write a single image to a file"""
     with open(filename, "w") as f:
@@ -349,7 +444,11 @@ def generate_voc_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
             error_flag = True
     logging.info("Wrote {} VOC files to {}".format(len(ims), output_dir))
 
-    return write_license_report(ims, output_dir) or error_flag
+    return (
+        write_license_report(ims, output_dir)
+        or write_geometry_report(ims, output_dir)
+        or error_flag
+    )
 
 
 def generate_coco_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
@@ -390,7 +489,12 @@ def generate_coco_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
         )
 
     # Encode categories in sorted order
-    concepts = sorted(set(box.concept for image in ims for box in image.boundingBoxes))
+    # Categories span boxes AND outlines. An animal annotated only by an outline used to have no
+    # category at all, because the set was built from boxes alone.
+    concepts = sorted(
+        {box.concept for image in ims for box in image.boundingBoxes or []}
+        | {mask.concept for image in ims for mask in image.rleMasks or []}
+    )
     coco_categories = [
         ObjectDetectionCategory(id=idx, name=concept, supercategory="")
         for idx, concept in enumerate(concepts, start=1)
@@ -399,6 +503,7 @@ def generate_coco_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
     # Encode images and annotations
     coco_images = []
     coco_annotations = []
+    rle_segmentations = {}  # annotation id -> COCO RLE, patched in at write time
     for image in ims:
         image_id = len(coco_images) + 1
         coco_image = COCOImage(
@@ -415,7 +520,7 @@ def generate_coco_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
         )
         coco_images.append(coco_image)
 
-        for box in image.boundingBoxes:
+        for box in exclude_derived_boxes(image):
             box_id = len(coco_annotations) + 1
             coco_annotation = ObjectDetectionAnnotation(
                 id=box_id,
@@ -428,6 +533,39 @@ def generate_coco_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
             )
             coco_annotations.append(coco_annotation)
 
+        # OUTLINES, which this exporter has never emitted. They need no conversion: rleCounts is
+        # already COCO's compressed RLE, the same bytes pycocotools reads.
+        #
+        # It cannot be set here, though. coco_lib types segmentation as List[List[float]] --
+        # polygons only -- so passing COCO's {counts, size} form raises a ValidationError. The
+        # value is therefore recorded now and patched into the serialised dict below, which keeps
+        # ids consistent with the annotations coco_lib built.
+        for mask in image.rleMasks or []:
+            bbox = mask_bbox(mask)
+            if bbox is None or not mask.rleCounts:
+                logging.warning(
+                    "Skipping outline %s: the server cached no extent for it", mask.uuid
+                )
+                continue
+            mask_id = len(coco_annotations) + 1
+            coco_annotations.append(
+                ObjectDetectionAnnotation(
+                    id=mask_id,
+                    image_id=image_id,
+                    category_id=concepts.index(mask.concept) + 1,
+                    segmentation=[],  # replaced by the RLE below
+                    area=float(bbox[2] * bbox[3]),
+                    bbox=[float(v) for v in bbox],
+                    # iscrowd=1 is what COCO uses for an RLE segmentation, and it is what tells
+                    # pycocotools to read counts/size rather than a polygon.
+                    iscrowd=1,
+                )
+            )
+            rle_segmentations[mask_id] = {
+                "counts": mask.rleCounts,
+                "size": [mask.maskHeight, mask.maskWidth],  # COCO order: height first
+            }
+
     # Combine them into a dataset
     coco_dataset = ObjectDetectionDataset(
         info=coco_info,
@@ -437,17 +575,30 @@ def generate_coco_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
         categories=coco_categories,
     )
 
-    # Write
+    # Write.
+    #
+    # Serialised through coco_lib, then patched, rather than saved and re-read. The outlines cannot
+    # go through its model at all (segmentation is typed to polygons), so the RLE is spliced into
+    # the payload it produced -- once, before anything touches the disk.
     output_path = os.path.join(output_dir, "dataset.json")
+    payload = json.loads(coco_dataset.to_json())
+    for annotation in payload.get("annotations", []):
+        segmentation = rle_segmentations.get(annotation.get("id"))
+        if segmentation is not None:
+            annotation["segmentation"] = segmentation
     try:
-        coco_dataset.save(output_path, indent=2)
-        logging.info("Wrote COCO dataset to {}".format(output_path))
+        with open(output_path, "w") as f:
+            json.dump(payload, f, indent=2)
+        logging.info(
+            "Wrote COCO dataset to %s (%d annotation(s), %d with an outline)",
+            output_path, len(coco_annotations), len(rle_segmentations),
+        )
     except OSError as e:
         logging.error("Error writing {}: {}".format(output_path, e))
         return True
 
-    # Per-annotation terms, which COCO has no field for. See write_license_report.
-    return write_license_report(ims, output_dir)
+    # Per-annotation terms, which COCO has no field for, and the points it cannot hold at all.
+    return write_license_report(ims, output_dir) or write_geometry_report(ims, output_dir)
 
 
 def generate_yolo_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
@@ -455,8 +606,12 @@ def generate_yolo_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
     error_flag = False
 
     # Create the concept -> index mapping
-    concepts = sorted(set(box.concept for image in ims for box in image.boundingBoxes))
+    concepts = sorted(
+        {box.concept for image in ims for box in image.boundingBoxes or []}
+        | {mask.concept for image in ims for mask in image.rleMasks or []}
+    )
     concept_to_index = {concept: idx for idx, concept in enumerate(concepts)}
+    masks_as_boxes = [0]  # list so the writer loop below can count into it
 
     labels_dir = os.path.join(output_dir, "labels")
     if not os.path.exists(labels_dir):
@@ -501,28 +656,48 @@ def generate_yolo_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
         logging.debug("Writing YOLO {}".format(filename))
         try:
             with open(filename, "w") as f:
-                for box in image.boundingBoxes:
-                    x_center = box.x + box.width / 2
-                    y_center = box.y + box.height / 2
-                    x_center_norm = x_center / image.width
-                    y_center_norm = y_center / image.height
-                    width_norm = box.width / image.width
-                    height_norm = box.height / image.height
-                    f.write(
-                        "{} {} {} {} {}\n".format(
-                            concept_to_index[box.concept],
-                            x_center_norm,
-                            y_center_norm,
-                            width_norm,
-                            height_norm,
-                        )
+                for box in exclude_derived_boxes(image):
+                    write_yolo_line(
+                        f, concept_to_index[box.concept],
+                        box.x, box.y, box.width, box.height,
+                        image.width, image.height,
                     )
+                # OUTLINES, as detection boxes at their own cached extent.
+                #
+                # YOLO's segmentation format wants a normalized POLYGON, and what the server has is
+                # run-length encoding; converting would mean decoding the mask and tracing contours,
+                # which needs numpy in a package that currently depends on none of it, and would
+                # approximate the outline rather than carry it.
+                #
+                # Dropping them instead would be worse: the animal would simply not be in the
+                # dataset. So YOLO gets the location, at full precision, and geometry.json keeps
+                # the outline itself. The count is logged rather than left to be noticed.
+                for mask in image.rleMasks or []:
+                    bbox = mask_bbox(mask)
+                    if bbox is None:
+                        continue
+                    write_yolo_line(
+                        f, concept_to_index[mask.concept], *bbox,
+                        image.width, image.height,
+                    )
+                    masks_as_boxes[0] += 1
         except OSError as e:
             logging.error("Error writing {}: {}".format(filename, e))
             error_flag = True
     logging.info("Wrote {} YOLO files to {}".format(len(ims), labels_dir))
+    if masks_as_boxes[0]:
+        logging.warning(
+            "%d outline(s) were written as bounding boxes: YOLO's segmentation format needs a "
+            "polygon and FathomNet stores run-length encoding. The outlines themselves are in "
+            "geometry.json, and --format coco carries them natively.",
+            masks_as_boxes[0],
+        )
 
-    return write_license_report(ims, output_dir) or error_flag
+    return (
+        write_license_report(ims, output_dir)
+        or write_geometry_report(ims, output_dir)
+        or error_flag
+    )
 
 
 def generate_dataset(args: Arguments, ims: List[AImageDTO]) -> bool:
