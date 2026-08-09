@@ -1114,6 +1114,12 @@ def main():
         logging.info("Image querying interrupted by user")
         exit(0)
 
+    if dataset_images is None:
+        # Count mode. get_images has printed its table and there is nothing to write; None is its
+        # success value, not an empty result, and conflating the two here made every successful
+        # count run the empty-result diagnosis below and exit 1 against a healthy server.
+        exit(0)
+
     if not dataset_images:  # Ensure there are images to use
         # An empty result is normally just an empty result. But if the review-state flags were sent
         # and the same query without them finds data, the server has the defect described in

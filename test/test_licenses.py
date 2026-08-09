@@ -16,6 +16,7 @@ from fathomnet.scripts.fathomnet_generate import (
     exclude_derived_boxes,
     filter_by_license,
     Arguments,
+    main,
     retry_without_state_flags,
     write_geometry_report,
     write_license_report,
@@ -299,3 +300,27 @@ class TestEmptyResultDiagnosis(TestCase):
     def test_a_failing_probe_never_becomes_the_failure(self):
         with mock.patch("fathomnet.api.images.find", side_effect=ValueError("boom")):
             self.assertIsNone(retry_without_state_flags(self._args()))
+
+
+class TestCountMode(TestCase):
+    """--count prints its table and writes nothing; get_images signals it by returning None.
+
+    main() used to test that with ``if not dataset_images``, conflating count-mode success with an
+    empty result. The review-state flags are sent by default, so every successful count then ran
+    the empty-result diagnosis, found data (there IS data), reported a server defect, and exited 1.
+    """
+
+    def test_a_successful_count_exits_0_and_never_probes(self):
+        args = Arguments(
+            output=None, concepts=["Sebastes"],
+            base_constraints=GeoImageConstraints(includeVerified=True, includeUnverified=True),
+            include_all=False, format="coco", img_dir=None,
+        )
+        with mock.patch("fathomnet.scripts.fathomnet_generate.parse_args", return_value=args):
+            with mock.patch(
+                "fathomnet.api.images.find", return_value=[_image("a", "CC0", ["CC0"])]
+            ) as find:
+                with self.assertRaises(SystemExit) as cm:
+                    main()
+        self.assertEqual(cm.exception.code, 0, "a count that succeeded is not a failure")
+        self.assertEqual(find.call_count, 1, "the empty-result probe must not run after a count")
