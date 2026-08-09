@@ -347,6 +347,39 @@ def download_imgs(args: Arguments, ims: List[AImageDTO]):
     logging.info(f"Downloaded {flag} new images to {args.img_dir}")
 
 
+def retry_without_state_flags(args: Arguments) -> Optional[list]:
+    """Diagnose an empty result that should not have been empty.
+
+    Some deployed FathomNet servers return NOTHING as soon as includeVerified or includeUnverified
+    is present -- not "no matches", but zero rows for any value, including includeUnverified=True
+    on a corpus that is 98% unverified. The same query with the flags omitted returns data.
+
+    fathomnet-generate sends both flags as True by default (they are argparse store_false targets),
+    so on such a server EVERY default invocation reports "Found 0 unique images" and exits 0. That
+    reads as "your query matched nothing" when it means "this server cannot answer this query",
+    and the two send you to completely different places.
+
+    Returns the rows the unfiltered query found, or None if it is genuinely empty.
+    """
+    base = args.base_constraints
+    if base.includeVerified is None and base.includeUnverified is None:
+        return None  # the flags were not the problem
+
+    # The SAME question the fetch asked, minus the flags. base_constraints carries no concept --
+    # generate_constraints applies those per query -- so probing it directly would ask an
+    # unconstrained question and prove nothing about the query that actually came back empty.
+    constraints = next(
+        iter(generate_constraints(args.concepts, base)), base
+    ) if args.concepts else base
+    probe = constraints.model_copy(
+        update={"includeVerified": None, "includeUnverified": None, "limit": 1, "offset": 0}
+    )
+    try:
+        return images.find(probe) or None
+    except Exception:  # noqa: BLE001 - a diagnostic must never become the failure
+        return None
+
+
 def get_images(args: Arguments) -> Optional[List[AImageDTO]]:
     """Get images for the dataset as specified"""
     # Are we counting only?
@@ -1037,6 +1070,20 @@ def main():
         exit(0)
 
     if not dataset_images:  # Ensure there are images to use
+        # An empty result is normally just an empty result. But if the review-state flags were sent
+        # and the same query without them finds data, the server has the defect described in
+        # retry_without_state_flags and the silence is misleading rather than informative.
+        if retry_without_state_flags(args) is not None:
+            logging.error(
+                "No images matched, but the same query WITHOUT --exclude-unverified / "
+                "--exclude-verified does return data. This server returns nothing whenever a "
+                "review-state flag is present, which is a server defect rather than an empty "
+                "result: fathomnet-generate sends both flags by default, so every query hits it. "
+                "There is no client-side workaround that preserves the filter; the server needs "
+                "the fix. Until then the data is reachable through "
+                "fathomnet.api.images.find_by_concept()."
+            )
+            exit(1)
         exit(0)
 
     # Licensing, before anything is written. Filter first so the gate only judges rows that were

@@ -3,12 +3,20 @@ import os
 import tempfile
 from unittest import TestCase, mock
 
-from fathomnet.dto import ABoundingBoxDTO, AImageDTO, APointDTO, ARleMaskDTO
+from fathomnet.dto import (
+    ABoundingBoxDTO,
+    AImageDTO,
+    APointDTO,
+    ARleMaskDTO,
+    GeoImageConstraints,
+)
 from fathomnet.scripts.fathomnet_generate import (
     UNRECORDED,
     enforce_licenses,
     exclude_derived_boxes,
     filter_by_license,
+    Arguments,
+    retry_without_state_flags,
     write_geometry_report,
     write_license_report,
 )
@@ -225,3 +233,41 @@ class TestGeometryExport(TestCase):
         with tempfile.TemporaryDirectory() as d:
             self.assertFalse(write_geometry_report([_image("a", "CC0")], d))
             self.assertFalse(os.path.exists(os.path.join(d, "geometry.json")))
+
+
+class TestEmptyResultDiagnosis(TestCase):
+    """An empty result and a broken server look identical from the command line.
+
+    fathomnet-generate sends includeVerified and includeUnverified as True by default -- they are
+    argparse store_false targets -- and some deployed servers return zero rows whenever either flag
+    is present, for any value. The tool reported "Found 0 unique images" and exited 0, which reads
+    as "your query matched nothing" when it means "this server cannot answer this query".
+    """
+
+    def _args(self, **kw):
+        base = GeoImageConstraints(includeVerified=True, includeUnverified=True, **kw)
+        return Arguments(
+            output="/tmp/x", concepts=["Sebastes"], base_constraints=base,
+            include_all=False, format="coco", img_dir=None,
+        )
+
+    def test_reports_a_defect_when_dropping_the_flags_finds_data(self):
+        with mock.patch("fathomnet.api.images.find", return_value=[AImageDTO(uuid="a")]):
+            self.assertIsNotNone(retry_without_state_flags(self._args()))
+
+    def test_stays_silent_when_the_query_is_genuinely_empty(self):
+        """Without this the tool would cry defect on every legitimately empty search."""
+        with mock.patch("fathomnet.api.images.find", return_value=[]):
+            self.assertIsNone(retry_without_state_flags(self._args()))
+
+    def test_does_not_probe_when_no_state_flag_was_sent(self):
+        """If the flags were not sent they cannot be the cause, and the probe is wasted traffic."""
+        args = self._args()
+        args.base_constraints = GeoImageConstraints()
+        with mock.patch("fathomnet.api.images.find") as find:
+            self.assertIsNone(retry_without_state_flags(args))
+            find.assert_not_called()
+
+    def test_a_failing_probe_never_becomes_the_failure(self):
+        with mock.patch("fathomnet.api.images.find", side_effect=ValueError("boom")):
+            self.assertIsNone(retry_without_state_flags(self._args()))
