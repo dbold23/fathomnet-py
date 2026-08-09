@@ -22,7 +22,9 @@ from coco_lib.objectdetection import (
     ObjectDetectionDataset,
 )
 
-from ..api import darwincore, images, taxa, worms
+import json
+
+from ..api import darwincore, images, licenses, taxa, worms
 from ..dto import AImageDTO, GeoImageConstraints
 
 
@@ -36,6 +38,8 @@ class Arguments:
     include_all: bool
     format: str
     img_dir: str
+    license: Optional[List[str]] = None
+    skip_unlicensed: bool = False
 
 
 def comma_list(s: str) -> List[str]:
@@ -73,6 +77,154 @@ def generate_constraints(
     """Generate GeoImageConstraints instances for a list of concepts from a base set of constraints"""
     for concept in concepts:
         yield base_constraints.model_copy(update={"concept": concept})
+
+
+# ---------------------------------------------------------------------------
+# Licensing
+#
+# This script used to stamp one hardcoded licence -- name "FathomNet", pointing at a URL that 404s
+# -- onto every image of every export, regardless of what the rows said. A researcher could not
+# tell a CC0 slice from a CC-BY-NC one, and 51% of the FathomNet corpus is CC-BY-NC-ND, which
+# permits no derivative at all.
+#
+# There are two independent axes and neither can be derived from the other:
+#   the IMAGE licence      governs the pixels
+#   the ANNOTATION licence governs one contribution, and several under one image may differ
+# ---------------------------------------------------------------------------
+
+UNRECORDED = "(no license recorded)"
+
+# Fallback URLs for the SPDX ids FathomNet uses, so a dataset can be read without a network call.
+# Consulted only when the server's own catalog is unavailable; the catalog always wins.
+_SPDX_URLS = {
+    "CC0": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "CC-BY": "https://creativecommons.org/licenses/by/4.0/",
+    "CC-BY-SA": "https://creativecommons.org/licenses/by-sa/4.0/",
+    "CC-BY-NC": "https://creativecommons.org/licenses/by-nc/4.0/",
+    "CC-BY-NC-SA": "https://creativecommons.org/licenses/by-nc-sa/4.0/",
+    "CC-BY-ND": "https://creativecommons.org/licenses/by-nd/4.0/",
+    "CC-BY-NC-ND": "https://creativecommons.org/licenses/by-nc-nd/4.0/",
+}
+
+
+def license_catalog() -> dict:
+    """SPDX id -> (name, url), from the server when it can say and the table above when it cannot."""
+    try:
+        return {
+            entry.spdxId: (entry.name, entry.url) for entry in licenses.find_all()
+        }
+    except Exception:  # noqa: BLE001 - an export must not fail because a lookup did
+        return {spdx: (spdx, url) for spdx, url in _SPDX_URLS.items()}
+
+
+def enforce_licenses(ims: List[AImageDTO], skip_unlicensed: bool) -> List[AImageDTO]:
+    """Refuse to describe data whose terms are unknown.
+
+    The rule is that an image with no recorded licence does not enter a dataset, because writing it
+    means either inventing terms or shipping a file that cannot state them. Both are worse than a
+    smaller dataset.
+
+    The subtlety is that "unlicensed" and "this server cannot say" look identical from here -- both
+    arrive as ``imageLicense is None``. They call for opposite responses, so this asks the server
+    which it is. A deployment predating granular licensing has no /licenses endpoint; refusing
+    there would break every export for every user of it while fixing nothing, since there is no
+    licence to be had. So that case WARNS, loudly and by name, and continues.
+    """
+    if not licenses.supported():
+        logging.warning(
+            "This FathomNet server does not record licenses (no /licenses endpoint), so the "
+            "dataset cannot state the terms of anything in it. Every image will be marked "
+            "'%s'. Check the terms at https://www.fathomnet.org/datause before "
+            "redistributing or training on this data.",
+            UNRECORDED,
+        )
+        return ims
+
+    unlicensed = [im for im in ims if not im.imageLicense]
+    if not unlicensed:
+        return ims
+
+    sample = ", ".join(im.uuid for im in unlicensed[:5] if im.uuid)
+    more = "" if len(unlicensed) <= 5 else " (and {} more)".format(len(unlicensed) - 5)
+    if not skip_unlicensed:
+        logging.error(
+            "%d of %d images record no license, so their terms cannot be stated: %s%s\n"
+            "Refusing to write a dataset that would have to invent them. Ask the contributor to "
+            "set a license, narrow the slice with --license, or pass --skip-unlicensed to leave "
+            "these images out.",
+            len(unlicensed), len(ims), sample, more,
+        )
+        exit(1)
+
+    logging.warning(
+        "Skipping %d of %d images that record no license: %s%s",
+        len(unlicensed), len(ims), sample, more,
+    )
+    return [im for im in ims if im.imageLicense]
+
+
+def filter_by_license(ims: List[AImageDTO], allowed: List[str]) -> List[AImageDTO]:
+    """Keep only images whose IMAGE license is in ``allowed``.
+
+    Client-side on purpose. GeoImageConstraints has no license property, and the server's
+    constraints DTO silently drops unknown ones -- a server-side filter would render a flag that
+    looks like it works and returns the unfiltered corpus.
+    """
+    allowed_set = {spdx.strip() for spdx in allowed if spdx.strip()}
+    kept = [im for im in ims if im.imageLicense in allowed_set]
+    logging.info(
+        "License filter %s: kept %d of %d images",
+        sorted(allowed_set), len(kept), len(ims),
+    )
+    return kept
+
+
+def write_license_report(ims: List[AImageDTO], output_dir: str) -> bool:
+    """Write licenses.json: the per-annotation terms, and a count per license.
+
+    This exists because COCO has nowhere to put a per-annotation license. Its ``licenses`` list is
+    keyed from ``images[].license`` and its annotation object has no license field at all; adding
+    one is not possible through coco_lib either, whose Dataset declares
+    ``annotations: List[ObjectDetectionAnnotation]``, so pydantic serialises by the declared type
+    and strips any subclass field. Rather than reach back into the JSON that library just wrote,
+    the per-annotation axis goes in a sidecar -- written for every format, so it is one place to
+    look regardless of how the dataset was exported.
+    """
+    per_image = {}
+    counts = {}
+    for image in ims:
+        entries = []
+        for box in image.boundingBoxes or []:
+            spdx = box.annotationLicense or UNRECORDED
+            counts[spdx] = counts.get(spdx, 0) + 1
+            entries.append({"uuid": box.uuid, "concept": box.concept, "license": spdx})
+        per_image[image.uuid] = {
+            "imageLicense": image.imageLicense or UNRECORDED,
+            # The terms a NEW annotation on this image would inherit. Recorded because it explains
+            # why a given annotation carries what it carries.
+            "annotationLicenseDefault": image.annotationLicense or UNRECORDED,
+            "annotations": entries,
+        }
+
+    report = {
+        "note": (
+            "Per-annotation licenses. COCO cannot express these: its licenses list is keyed from "
+            "images[].license and its annotation object has no license field. The most "
+            "restrictive license present governs practical use of the whole dataset."
+        ),
+        "annotationLicenseCounts": counts,
+        "images": per_image,
+    }
+
+    path = os.path.join(output_dir, "licenses.json")
+    try:
+        with open(path, "w") as f:
+            json.dump(report, f, indent=2, sort_keys=True)
+    except OSError as e:
+        logging.error("Error writing {}: {}".format(path, e))
+        return True
+    logging.info("Wrote license report to {}".format(path))
+    return False
 
 
 def write_voc(image: AImageDTO, filename: str):
@@ -197,7 +349,7 @@ def generate_voc_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
             error_flag = True
     logging.info("Wrote {} VOC files to {}".format(len(ims), output_dir))
 
-    return error_flag
+    return write_license_report(ims, output_dir) or error_flag
 
 
 def generate_coco_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
@@ -211,10 +363,31 @@ def generate_coco_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
         date_created=datetime.datetime.now(),
     )
 
-    # Set the FathomNet license
-    fathomnet_license = COCOLicense(
-        id=0, name="FathomNet", url="http://fathomnet.org/fathomnet/#/license"
-    )
+    # THE LICENSES ACTUALLY PRESENT, one entry per distinct image license in this slice.
+    #
+    # This used to be a single hardcoded entry -- name "FathomNet", url ".../#/license", which
+    # 404s (issue #33) -- stamped on every image of every export. It said nothing true: a CC0
+    # slice and a CC-BY-NC-ND slice produced byte-identical license blocks.
+    #
+    # ids are assigned over the SORTED set so the same slice exports the same ids every run.
+    # Otherwise two exports of one query would diff, and a dataset that will not reproduce is hard
+    # to cite.
+    catalog = license_catalog()
+    present = sorted({image.imageLicense or UNRECORDED for image in ims})
+    coco_licenses = []
+    license_ids = {}
+    for idx, spdx in enumerate(present):
+        name, url = catalog.get(spdx, (spdx, None))
+        license_ids[spdx] = idx
+        coco_licenses.append(
+            COCOLicense(
+                id=idx,
+                name=spdx if spdx != UNRECORDED else UNRECORDED,
+                # A license with no URL is better than one pointing somewhere wrong. The datause
+                # page is the honest destination for "we do not know".
+                url=url or "https://www.fathomnet.org/datause",
+            )
+        )
 
     # Encode categories in sorted order
     concepts = sorted(set(box.concept for image in ims for box in image.boundingBoxes))
@@ -233,7 +406,7 @@ def generate_coco_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
             width=image.width,
             height=image.height,
             file_name=f"{image.uuid}.{image.url.split('.')[-1]}",
-            license=fathomnet_license.id,
+            license=license_ids[image.imageLicense or UNRECORDED],
             flickr_url=image.url,
             coco_url=image.url,
             date_captured=datetime.datetime.fromisoformat(image.timestamp.rstrip("Z"))
@@ -258,7 +431,7 @@ def generate_coco_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
     # Combine them into a dataset
     coco_dataset = ObjectDetectionDataset(
         info=coco_info,
-        licenses=[fathomnet_license],
+        licenses=coco_licenses,
         images=coco_images,
         annotations=coco_annotations,
         categories=coco_categories,
@@ -273,7 +446,8 @@ def generate_coco_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
         logging.error("Error writing {}: {}".format(output_path, e))
         return True
 
-    return False
+    # Per-annotation terms, which COCO has no field for. See write_license_report.
+    return write_license_report(ims, output_dir)
 
 
 def generate_yolo_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
@@ -294,11 +468,22 @@ def generate_yolo_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
         os.makedirs(images_dir)
 
     # Write annotation YAML file to output directory
+    # The licenses present, in the file a YOLO run actually reads. Ultralytics ignores unknown
+    # keys, so this costs nothing and means the terms travel with the dataset rather than in a
+    # README nobody opens.
+    image_licenses = sorted({image.imageLicense or UNRECORDED for image in ims})
     yaml_data = {
         "path": output_dir,
         "train": "images",
         "val": "images",
         "names": {idx: concept for idx, concept in enumerate(concepts)},
+        "licenses": {
+            "image": image_licenses,
+            "note": (
+                "The most restrictive license present governs practical use. Per-annotation "
+                "licenses are in licenses.json. Terms: https://www.fathomnet.org/datause"
+            ),
+        },
     }
     yaml_path = os.path.join(output_dir, "dataset.yaml")
     try:
@@ -337,7 +522,7 @@ def generate_yolo_dataset(ims: List[AImageDTO], output_dir: str) -> bool:
             error_flag = True
     logging.info("Wrote {} YOLO files to {}".format(len(ims), labels_dir))
 
-    return error_flag
+    return write_license_report(ims, output_dir) or error_flag
 
 
 def generate_dataset(args: Arguments, ims: List[AImageDTO]) -> bool:
@@ -366,6 +551,21 @@ def parse_args() -> Arguments:
     valid_dataset_formats = ["voc", "coco", "yolo"]
 
     parser.add_argument("-v", action="count", default=0, help="Increase verbosity")
+    parser.add_argument(
+        "--license",
+        dest="license",
+        type=comma_list,
+        help="Comma-separated SPDX ids to keep, e.g. CC0,CC-BY. Filters on the IMAGE license "
+        "(whether the pixels may be redistributed). Annotation-level selection is not available "
+        "here: POST /boundingboxes/query is the only endpoint that filters on annotation license.",
+    )
+    parser.add_argument(
+        "--skip-unlicensed",
+        dest="skip_unlicensed",
+        action="store_true",
+        help="Leave out images that record no license instead of refusing to export. Off by "
+        "default: a dataset that cannot state its terms should not be written by accident.",
+    )
     parser.add_argument(
         "-t",
         "--taxa",
@@ -647,6 +847,8 @@ def parse_args() -> Arguments:
         include_all=args.all,
         format=args.format,
         img_dir=args.img_dir,
+        license=args.license,
+        skip_unlicensed=args.skip_unlicensed,
     )
 
 
@@ -661,6 +863,21 @@ def main():
 
     if not dataset_images:  # Ensure there are images to use
         exit(0)
+
+    # Licensing, before anything is written. Filter first so the gate only judges rows that were
+    # going to be exported: narrowing to --license CC0 should not fail because some image outside
+    # the requested terms happens to be unlicensed.
+    if args.license:
+        dataset_images = filter_by_license(dataset_images, args.license)
+        if not dataset_images:
+            logging.error(
+                "No images match the requested license(s): %s", ", ".join(args.license)
+            )
+            exit(1)
+    dataset_images = enforce_licenses(dataset_images, args.skip_unlicensed)
+    if not dataset_images:
+        logging.error("Every image was skipped for want of a license; nothing to write.")
+        exit(1)
 
     try:
         error = generate_dataset(args, dataset_images)  # Generate the dataset

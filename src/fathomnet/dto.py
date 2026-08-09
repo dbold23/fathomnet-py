@@ -45,6 +45,20 @@ class AImageDTO(DTO):
     createdTimestamp: Optional[str] = None
     lastUpdatedTimestamp: Optional[str] = None
 
+    # Two INDEPENDENT licence axes, and neither can be computed from the other.
+    #
+    #   imageLicense      may a derivative be made from these pixels? Includes CC-BY-NC-ND, which
+    #                     is 51% of the corpus and permits no derivative at all.
+    #   annotationLicense the terms a NEW annotation on this image inherits when the contributor
+    #                     states none. A different question with a different answer: on the
+    #                     FathomNet corpus 643,973 images have the two axes disagreeing.
+    #
+    # Both are Optional and both were previously dropped in silence: pydantic v2 defaults to
+    # extra="ignore", so the server has been sending these and this client has been discarding
+    # them at parse time. Declaring them is the whole fix on the read side.
+    imageLicense: Optional[str] = None
+    annotationLicense: Optional[str] = None
+
     def to_pascal_voc(
         self, path: Optional[str] = None, pretty_print: bool = False
     ) -> str:
@@ -87,6 +101,16 @@ class AImageDTO(DTO):
                 ),
                 E.difficult("0"),
                 E.occluded(str(int(box.occluded) if box.occluded is not None else 0)),
+                # This contribution's own terms. NOT a standard Pascal VOC element -- VOC has no
+                # concept of licensing at all -- but every VOC consumer reads by tag name and
+                # ignores what it does not know, and the alternative is writing a file that cannot
+                # state the terms of the thing it describes. Omitted entirely when unrecorded,
+                # rather than written as an empty tag that reads like a licence of "".
+                *(
+                    [E.license(box.annotationLicense)]
+                    if box.annotationLicense is not None
+                    else []
+                ),
                 E.bndbox(
                     E.xmin(str(1 + box.x)),
                     E.xmax(str(1 + box.x + box.width)),
@@ -102,7 +126,17 @@ class AImageDTO(DTO):
             E.folder(folder_name),
             E.filename(base_name),
             E.path(path),
-            E.source(E.database("FathomNet")),
+            E.source(
+                E.database("FathomNet"),
+                # The IMAGE axis, which is the one that governs whether the pixels may be
+                # redistributed at all. Kept next to <database> because both describe provenance
+                # of the file rather than of any single annotation in it.
+                *(
+                    [E.license(self.imageLicense)]
+                    if self.imageLicense is not None
+                    else []
+                ),
+            ),
             E.size(E.width(str(self.width)), E.height(str(self.height)), E.depth("3")),
             E.segmented("0"),
             *objects,
@@ -154,6 +188,26 @@ class ABoundingBoxDTO(DTO):
     lastReviewedTimestamp: Optional[str] = None
     createdTimestamp: Optional[str] = None
     lastUpdatedTimestamp: Optional[str] = None
+
+    # The terms THIS contribution came under, which is not the image's terms and not the
+    # observation's. One animal can carry a box from one contributor and an outline from another
+    # under different licences, so this belongs on the geometry and cannot be lifted to the image.
+    annotationLicense: Optional[str] = None
+
+
+class LicenseDTO(DTO):
+    """An entry in the server's licence catalog.
+
+    ``selectable`` is the field that matters and the one that is easy to ignore: the catalog lists
+    every licence the corpus CONTAINS, including legacy ids like CC-BY-NC-ND that a new
+    contribution may no longer be created under. Offering the full list as choices would let a
+    caller select terms the server will refuse.
+    """
+
+    spdxId: Optional[str] = None
+    name: Optional[str] = None
+    url: Optional[str] = None
+    selectable: Optional[bool] = None
 
 
 class ApiKey(DTO):
